@@ -29,6 +29,7 @@ body.demo #ui,body.demo #tip{display:none}
 <canvas id="bg" width="720" height="1280"></canvas>
 <canvas id="gl" width="720" height="1280"></canvas>
 <canvas id="ov" width="720" height="1280"></canvas>
+<div id="err" style="display:none;position:absolute;left:12px;right:12px;top:14px;z-index:9;background:rgba(60,10,20,.92);color:#ffd9d9;border:1px solid #ff8fa3;border-radius:12px;padding:10px 12px;font-size:13px;font-family:sans-serif;word-break:break-all"></div>
 <div id="tip">拖动旋转 · 点击烟花 · 挂照片只在本机读取</div>
 <div id="ui">
  <label for="photoInput">挂照片</label>
@@ -45,6 +46,8 @@ body.demo #ui,body.demo #tip{display:none}
 </div></div>
 <script>
 "use strict";
+function showErr(m){var e=document.getElementById('err');if(e){e.style.display='block';e.textContent=m;}}
+window.addEventListener('error',function(ev){showErr('页面出错：'+(ev.message||ev.type));});
 const W=720,H=1280,CX=360;
 let seed=20261225;
 function rnd(){seed=(seed+0x6D2B79F5)|0;let z=seed;z=Math.imul(z^(z>>>15),z|1);z^=z+Math.imul(z^(z>>>7),z|61);return ((z^(z>>>14))>>>0)/4294967296;}
@@ -164,13 +167,27 @@ for(let i=0;i<1100;i++){
   push(rr(-380,380),rr(0,1280),rr(-260,260),0,0,0,
        0.92,0.96,1, 1.1+Math.pow(layer,1.7)*6.4, rr(22,105), 6);
 }
-const COUNT=P.length/13;
+// adaptive: phones get half the particles (still ~23k), weak devices a third
+const IS_MOBILE=(window.matchMedia&&matchMedia('(pointer:coarse)').matches)||Math.min(innerWidth,innerHeight)<820;
+const STEP=(navigator.hardwareConcurrency&&navigator.hardwareConcurrency<=4)?3:(IS_MOBILE?2:1);
+if(STEP>1){const Q=[];for(let i=0;i<P.length;i+=13*STEP)for(let k=0;k<13;k++)Q.push(P[i+k]);P.length=0;for(const v of Q)P.push(v);}
+let COUNT=P.length/13;
 window.__count=COUNT;window.__P=P;
 
 // ---------- WebGL ----------
 const cv=document.getElementById('gl');
-const gl=cv.getContext('webgl',{alpha:true,antialias:true,preserveDrawingBuffer:true});
-const VS=`
+const DYN=6000;const dynData=new Float32Array(DYN*7);
+let gl=null,prog=null,buf=null,U={},prog2=null,dynBuf=null,attr=null,resetAttribs=null;
+cv.addEventListener('webglcontextlost',function(e){e.preventDefault();gl=null;showErr('WebGL 上下文丢失，已切换 Canvas2D 兜底渲染');});
+try{
+const GL_ATTRS={alpha:true,antialias:false,depth:false,stencil:false,preserveDrawingBuffer:false,powerPreference:'high-performance',failIfMajorPerformanceCaveat:false};
+gl=cv.getContext('webgl',GL_ATTRS)||cv.getContext('experimental-webgl',GL_ATTRS);
+if(!gl)throw new Error('浏览器不支持 WebGL');
+// varying precision must match between stages on strict mobile drivers (Mali/Adreno):
+// vertex defaults to highp, fragment was mediump -> link failure / black screen.
+const FRAG_HIGHP=gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER,gl.HIGH_FLOAT).precision>0;
+const PREC=FRAG_HIGHP?'precision highp float;\n':'precision mediump float;\n';
+const VS=PREC+`
 attribute vec3 aT; attribute vec3 aS; attribute vec3 aC;
 attribute float aSize; attribute float aDelay; attribute float aKind; attribute float aPh;
 uniform float uT,uRot,uZoom,uPass,uFlash,uTheme,uShape;
@@ -263,8 +280,7 @@ void main(){
   vA=alpha*(uPass<0.5?0.035:0.82);
   vPass=uPass; vKind=aKind; vSeed=fract(aPh*0.913);
 }`;
-const FS=`
-precision mediump float;
+const FS=PREC+`
 varying vec3 vC; varying float vA; varying float vPass; varying float vKind; varying float vSeed;
 void main(){
   vec2 d=gl_PointCoord-0.5; float r2=dot(d,d)*4.0;
@@ -290,40 +306,39 @@ void main(){
   gl_FragColor=vec4(col*a,a);
 }`;
 function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
-  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))console.log(gl.getShaderInfoLog(s));return s;}
-const prog=gl.createProgram();
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error('shader 编译失败：'+gl.getShaderInfoLog(s));return s;}
+prog=gl.createProgram();
 gl.attachShader(prog,sh(gl.VERTEX_SHADER,VS));
 gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,FS));
-gl.linkProgram(prog);gl.useProgram(prog);
-const buf=gl.createBuffer();
+gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw new Error('主 shader 链接失败：'+gl.getProgramInfoLog(prog));gl.useProgram(prog);
+buf=gl.createBuffer();
 gl.bindBuffer(gl.ARRAY_BUFFER,buf);
 gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(P),gl.STATIC_DRAW);
 const STR=13*4;
-function resetAttribs(){for(let i=0;i<16;i++)gl.disableVertexAttribArray(i);}
-function attr(name,size,off){const l=gl.getAttribLocation(prog,name);
-  gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,size,gl.FLOAT,false,STR,off*4);}
+resetAttribs=function(){const m=gl.getParameter(gl.MAX_VERTEX_ATTRIBS);for(let i=0;i<m;i++)gl.disableVertexAttribArray(i);};
+attr=function(name,size,off){const l=gl.getAttribLocation(prog,name);if(l<0)return;
+  gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,size,gl.FLOAT,false,STR,off*4);};
 attr('aT',3,0);attr('aS',3,3);attr('aC',3,6);attr('aSize',1,9);attr('aDelay',1,10);attr('aKind',1,11);attr('aPh',1,12);
-const U={};['uT','uRot','uZoom','uPass','uFlash','uTheme','uShape'].forEach(n=>U[n]=gl.getUniformLocation(prog,n));
+U={};['uT','uRot','uZoom','uPass','uFlash','uTheme','uShape'].forEach(n=>U[n]=gl.getUniformLocation(prog,n));
 
 // dynamic points (fireworks + hero trail)
-const DYN=6000;
-const dynData=new Float32Array(DYN*7); // x y size r g b a
-const dynBuf=gl.createBuffer();
-const VS2=`attribute vec2 aP; attribute float aSz; attribute vec4 aCol;
+dynBuf=gl.createBuffer();
+const VS2=PREC+`attribute vec2 aP; attribute float aSz; attribute vec4 aCol;
 varying vec4 vC;
 void main(){gl_Position=vec4(aP.x/360.0-1.0,1.0-aP.y/640.0,0.,1.);
 gl_PointSize=clamp(aSz,1.0,72.0);vC=aCol;}`;
-const FS2=`precision mediump float;varying vec4 vC;
+const FS2=PREC+`varying vec4 vC;
 void main(){vec2 d=gl_PointCoord-0.5;float r2=dot(d,d)*4.0;if(r2>1.0)discard;
 float halo=exp(-r2*2.1)*smoothstep(1.0,0.25,r2);
 float core=exp(-r2*10.0);
 float a=(halo*0.75+core*0.9)*vC.a;if(a<0.003)discard;
 vec3 col=mix(vC.rgb,vec3(1.0,0.98,0.94),core*0.55);
 gl_FragColor=vec4(col*a,a);}`;
-const prog2=gl.createProgram();
+prog2=gl.createProgram();
 gl.attachShader(prog2,sh(gl.VERTEX_SHADER,VS2));
 gl.attachShader(prog2,sh(gl.FRAGMENT_SHADER,FS2));
-gl.linkProgram(prog2);
+gl.linkProgram(prog2);if(!gl.getProgramParameter(prog2,gl.LINK_STATUS))throw new Error('动态 shader 链接失败：'+gl.getProgramInfoLog(prog2));
+}catch(e){gl=null;showErr('WebGL 初始化失败，已切换 Canvas2D 兜底：'+e.message);}
 
 
 // ---------- background scene: nebula sky, snow mountains, lake ----------
@@ -776,6 +791,23 @@ function drawCodeWindow(t){
   ctx.restore();
 }
 
+function drawFallback(t,rot,zoom){
+  const g=bgx;g.save();g.globalCompositeOperation='lighter';
+  const cr=Math.cos(rot),sr=Math.sin(rot);
+  for(let i=0;i<P.length;i+=13){
+    const kind=P[i+11];if(kind>5.5&&kind<6.5)continue; // snow skipped in fallback
+    const delay=P[i+10],cp=ease((t-delay)/2.3);if(cp<=0)continue;
+    const x=P[i],y=P[i+1],z=P[i+2];
+    const rx=(kind>1.5&&kind<2.5)?x:x*cr-z*sr, rz=(kind>1.5&&kind<2.5)?z:x*sr+z*cr;
+    const sc=950/(950+rz);
+    const sx=360+(360+rx*sc-360)*zoom, sy=680+(660+(y-660)*sc-680)*zoom;
+    const r=Math.max(0.7,P[i+9]*sc*zoom*0.55);
+    const a=cp*(kind<0.5?0.20:0.55);
+    g.fillStyle='rgba('+Math.round(P[i+6]*255)+','+Math.round(P[i+7]*255)+','+Math.round(P[i+8]*255)+','+a+')';
+    g.beginPath();g.arc(sx,sy,r,0,6.283);g.fill();
+  }
+  g.restore();
+}
 function render(t){
   if(isDemo)demoTimeline(t);
   nowT=t;
@@ -784,7 +816,8 @@ function render(t){
   const rot=dragRot+Math.max(0,t-3.5)*0.30;
   const flash=Math.exp(-Math.pow(t-5.35,2)/0.10)*0.9+Math.exp(-Math.pow(t-7.9,2)/0.16)*0.5;
   drawBackground(t);
-  gl.viewport(0,0,W,H);
+  if(!gl)drawFallback(t,rot,zoom);
+  if(gl){gl.viewport(0,0,W,H);
   gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);gl.disable(gl.DEPTH_TEST);
   gl.useProgram(prog);
@@ -794,7 +827,7 @@ function render(t){
   gl.uniform1f(U.uT,t);gl.uniform1f(U.uRot,rot);gl.uniform1f(U.uZoom,zoom);gl.uniform1f(U.uFlash,flash);
   gl.uniform1f(U.uTheme,themeIdx);gl.uniform1f(U.uShape,shapeIdx);
   gl.uniform1f(U.uPass,0);gl.drawArrays(gl.POINTS,0,COUNT);
-  gl.uniform1f(U.uPass,1);gl.drawArrays(gl.POINTS,0,COUNT);
+  gl.uniform1f(U.uPass,1);gl.drawArrays(gl.POINTS,0,COUNT);}
 
   // dynamic: hero trail + fireworks + shockwave ring
   let dn=0;
@@ -853,7 +886,7 @@ function render(t){
       }
     }
   }
-  gl.useProgram(prog2);
+  if(gl){gl.useProgram(prog2);
   gl.bindBuffer(gl.ARRAY_BUFFER,dynBuf);
   gl.bufferData(gl.ARRAY_BUFFER,dynData.subarray(0,dn*7),gl.DYNAMIC_DRAW);
   resetAttribs();
@@ -861,7 +894,7 @@ function render(t){
   gl.enableVertexAttribArray(lP);gl.vertexAttribPointer(lP,2,gl.FLOAT,false,28,0);
   gl.enableVertexAttribArray(lS);gl.vertexAttribPointer(lS,1,gl.FLOAT,false,28,8);
   gl.enableVertexAttribArray(lC);gl.vertexAttribPointer(lC,4,gl.FLOAT,false,28,12);
-  gl.drawArrays(gl.POINTS,0,dn);
+  gl.drawArrays(gl.POINTS,0,dn);}
 
   // overlay
   ctx.clearRect(0,0,W,H);
